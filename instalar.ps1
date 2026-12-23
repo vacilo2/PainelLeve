@@ -36,4 +36,4 @@ $sc = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
 $sc.TargetPath = $exe; $sc.WorkingDirectory = $dir; $sc.Description = 'Painel Leve'; $sc.Save()
 Start-Process $exe
 Write-Host "Pronto! PainelLeve $($rel.tag_name) instalado em $dir e configurado para iniciar com o Windows." -ForegroundColor Green
-Write-Host "O icone (dois sliders) fica na bandeja, ao lado do relogio. Clique esquerdo = mixer, clique direito = menu."
+Write-Host "O icone (gatinho amarelo) fica na bandeja, ao lado do relogio. Clique esquerdo = mixer, clique direito = menu."

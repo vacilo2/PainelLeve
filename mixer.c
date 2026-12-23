@@ -8,7 +8,13 @@
 #define COBJMACROS
 #define INITGUID
 #include <windows.h>
+#include <tlhelp32.h>
 #include <shellapi.h>
+#include <shobjidl.h>
+#include <appmodel.h>
+#ifndef APPLICATION_USER_MODEL_ID_MAX_LENGTH
+#define APPLICATION_USER_MODEL_ID_MAX_LENGTH 130
+#endif
 #include <windowsx.h>
 #include <dwmapi.h>
 #include <mmdeviceapi.h>
@@ -118,6 +124,30 @@ static BOOL FileDescription(const WCHAR *path, WCHAR *out, int n) {
     free(buf); return ok;
 }
 
+// Apps da Microsoft Store (empacotados) nao tem nome nem icone no .exe: pega do registro de apps do Windows
+// (shell:AppsFolder\<AUMID>), o mesmo nome e icone que aparecem no menu Iniciar.
+static BOOL StoreAppInfo(HANDLE proc, WCHAR *friendly, int fn, HICON *icon) {
+    WCHAR aumid[APPLICATION_USER_MODEL_ID_MAX_LENGTH]; UINT32 len = APPLICATION_USER_MODEL_ID_MAX_LENGTH;
+    if (GetApplicationUserModelId(proc, &len, aumid) != ERROR_SUCCESS) return FALSE;
+    WCHAR path[APPLICATION_USER_MODEL_ID_MAX_LENGTH + 32]; _snwprintf(path, APPLICATION_USER_MODEL_ID_MAX_LENGTH + 32, L"shell:AppsFolder\\%s", aumid);
+    IShellItem *it = NULL;
+    if (FAILED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&it))) return FALSE;
+    LPWSTR name = NULL;
+    if (SUCCEEDED(IShellItem_GetDisplayName(it, SIGDN_NORMALDISPLAY, &name))) { wcsncpy(friendly, name, fn - 1); friendly[fn - 1] = 0; CoTaskMemFree(name); }
+    IShellItemImageFactory *f = NULL;
+    if (SUCCEEDED(IShellItem_QueryInterface(it, &IID_IShellItemImageFactory, (void **)&f))) {
+        SIZE sz = { ICON_SZ, ICON_SZ }; HBITMAP bmp = NULL;
+        if (SUCCEEDED(IShellItemImageFactory_GetImage(f, sz, SIIGBF_ICONONLY, &bmp)) && bmp) {
+            HBITMAP mask = CreateBitmap(ICON_SZ, ICON_SZ, 1, 1, NULL);
+            ICONINFO ii = { TRUE, 0, 0, mask, bmp }; *icon = CreateIconIndirect(&ii);
+            DeleteObject(mask); DeleteObject(bmp);
+        }
+        IShellItemImageFactory_Release(f);
+    }
+    IShellItem_Release(it);
+    return friendly[0] != 0;
+}
+
 static HICON IconForProcess(DWORD pid, WCHAR *exeName, int n, WCHAR *friendly, int fn) {
     exeName[0] = 0; friendly[0] = 0;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -126,6 +156,7 @@ static HICON IconForProcess(DWORD pid, WCHAR *exeName, int n, WCHAR *friendly, i
     if (QueryFullProcessImageNameW(h, 0, path, &len)) {
         const WCHAR *base = wcsrchr(path, L'\\'); base = base ? base + 1 : path;
         wcsncpy(exeName, base, n - 1); exeName[n - 1] = 0;
+        if (StoreAppInfo(h, friendly, fn, &icon)) { CloseHandle(h); return icon; }
         FileDescription(path, friendly, fn);
         // pede ao proprio arquivo um icone no tamanho exato (fica nitido); se nao tiver, cai no padrao do shell
         if (PrivateExtractIconsW(path, 0, ICON_SZ, ICON_SZ, &icon, NULL, 1, 0) == 0 || !icon) {
@@ -141,6 +172,28 @@ static void PrettyName(const WCHAR *exe, WCHAR *out, int n) {   // "discord.exe"
     wcsncpy(out, exe, n - 1); out[n - 1] = 0;
     WCHAR *dot = wcsrchr(out, L'.'); if (dot) *dot = 0;
     if (out[0] >= L'a' && out[0] <= L'z') out[0] -= 32;
+}
+
+// Apps feitos com WebView2 (WhatsApp, Outlook novo...) tocam som por um processo msedgewebview2.exe.
+// Sobe na arvore de processos ate o app que o abriu, para mostrar o nome e o icone certos.
+static BOOL ExeIs(DWORD pid, const WCHAR *name) {
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid); if (!p) return FALSE;
+    WCHAR path[MAX_PATH]; DWORD n = MAX_PATH; BOOL ok = QueryFullProcessImageNameW(p, 0, path, &n); CloseHandle(p);
+    if (!ok) return FALSE;
+    WCHAR *f = wcsrchr(path, L'\\'); return _wcsicmp(f ? f + 1 : path, name) == 0;
+}
+static DWORD HostPid(DWORD pid) {
+    if (!ExeIs(pid, L"msedgewebview2.exe")) return pid;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0); if (snap == INVALID_HANDLE_VALUE) return pid;
+    DWORD cur = pid;
+    for (int depth = 0; depth < 8; depth++) {
+        DWORD parent = 0; PROCESSENTRY32W pe = { sizeof pe };
+        for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) if (pe.th32ProcessID == cur) { parent = pe.th32ParentProcessID; break; }
+        if (!parent) break;
+        cur = parent;
+        if (_wcsicmp(pe.szExeFile, L"msedgewebview2.exe") == 0 && !ExeIs(cur, L"msedgewebview2.exe")) { CloseHandle(snap); return cur; }
+    }
+    CloseHandle(snap); return pid;
 }
 
 static int CmpRows(const void *a, const void *b) { return _wcsicmp(((const Row *)a)->name, ((const Row *)b)->name); }
@@ -190,7 +243,7 @@ static void AddDevice(IMMDevice *dev) {
                 BOOL sys = IAudioSessionControl2_IsSystemSoundsSession(sc2) == S_OK;
                 if (!sys && pid == GetCurrentProcessId()) { IAudioSessionControl2_Release(sc2); IAudioSessionControl_Release(sc); continue; }   // nosso proprio bipe
                 WCHAR exe[MAX_PATH] = L"", friendly[96] = L""; HICON icon = NULL;
-                if (sys) wcscpy(exe, L"*system*"); else icon = IconForProcess(pid, exe, MAX_PATH, friendly, 96);
+                if (sys) wcscpy(exe, L"*system*"); else icon = IconForProcess(HostPid(pid), exe, MAX_PATH, friendly, 96);
                 if (exe[0] && SUCCEEDED(IAudioSessionControl2_QueryInterface(sc2, &IID_ISimpleAudioVolume, (void **)&sv))) {
                     Row *r = NULL;
                     for (int k = first; k < g_n; k++) if (!_wcsicmp(g_rows[k].key, exe)) { r = &g_rows[k]; break; }

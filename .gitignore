@@ -7,3 +7,9 @@
 # configuracao e logs locais
 config.ini
 tap.log
+start.log
+# dados do checklist e pagina pessoal do Notion
+local.h
+checklist.txt
+notas*.txt
+prints/

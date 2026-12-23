@@ -54,6 +54,18 @@ Clique direito no ícone → desmarque **Iniciar com o Windows** → **Sair**, e
   ícone por tipo de dispositivo, nomes amigáveis, animação de abertura.
 - Instância única; reaplica tudo se o Explorer reiniciar.
 
+## Checklist, notas e prints (Notion)
+
+Painel opcional ligado a uma página sua do Notion. No `config.ini`, seção `[notion]`, preencha `token=` (o token da sua
+integração, cifrado com DPAPI na primeira execução) e `pagina=` (id da página-mãe).
+
+- **Checklist** do dia, lido da subpágina "Checklist DD/MM".
+- **Notas** com formatação, salvas sozinhas; funcionam sem internet e sincronizam depois.
+- **Prints** — galeria com legenda, e **Quadro** para montar vários prints lado a lado, com caneta, marca-texto e borracha.
+- Tema claro e noturno em pixel art.
+
+`build_leve.cmd` gera o **Checklist Leve** (`ChecklistLeve.exe`): só essa parte, para Windows 10 e 11, sem mexer no Explorer.
+
 ## Compilar a partir do código
 
 Só precisa do [Zig](https://ziglang.org):

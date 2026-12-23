@@ -23,6 +23,8 @@
 #include <objbase.h>
 #include "mixer.h"
 #include "battery.h"
+#include "checklist.h"
+#include "notion.h"
 
 #define APP_NAME      L"PainelLeve"
 #define APP_TITLE     L"Painel Leve"
@@ -31,7 +33,7 @@
 #define TIMER_TICK    1
 #define TICK_MS       1000
 
-enum { ID_TRANSP = 100, ID_METER, ID_STARTUP, ID_EXIT, ID_MIXER, ID_BATTERY };
+enum { ID_TRANSP = 100, ID_METER, ID_STARTUP, ID_EXIT, ID_MIXER, ID_BATTERY, ID_CHECK };
 
 // ---- SetWindowCompositionAttribute (nao documentada) ----
 typedef struct { int AccentState; int AccentFlags; DWORD GradientColor; int AnimationId; } ACCENT_POLICY;
@@ -101,75 +103,8 @@ static void SetStartup(BOOL on) {
     HKEY k; if (!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &k)) { RegDeleteValueW(k, APP_NAME); RegCloseKey(k); }
 }
 
-// ---------------------------------------------------------------- icone da bandeja (desenhado em tempo de execucao)
-// Estilo do Windows 11: glifo branco em linha. Usa o "equalizador" (tres sliders) da fonte Segoe Fluent Icons,
-// desenhado em branco sobre preto; o brilho de cada pixel vira o canal alfa (antisserrilhado de verdade).
-static HICON MakeGlyphIcon(int size) {
-    BITMAPV5HEADER bi = {0};
-    bi.bV5Size = sizeof bi; bi.bV5Width = size; bi.bV5Height = -size; bi.bV5Planes = 1;
-    bi.bV5BitCount = 32; bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask = 0x00FF0000; bi.bV5GreenMask = 0x0000FF00; bi.bV5BlueMask = 0x000000FF; bi.bV5AlphaMask = 0xFF000000;
-    DWORD *px; HDC dc = CreateCompatibleDC(NULL);
-    HBITMAP color = CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
-    if (!color) { DeleteDC(dc); return NULL; }
-    HGDIOBJ ob = SelectObject(dc, color);
-    RECT r = { 0, 0, size, size }; HBRUSH blk = (HBRUSH)GetStockObject(BLACK_BRUSH); FillRect(dc, &r, blk);
-    HFONT f = CreateFontW(-MulDiv(size, 15, 16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe Fluent Icons");
-    HGDIOBJ of = SelectObject(dc, f);
-    WCHAR face[LF_FACESIZE] = L""; GetTextFaceW(dc, LF_FACESIZE, face);
-    BOOL ok = !_wcsicmp(face, L"Segoe Fluent Icons");
-    if (!ok) {                                           // Windows 10: mesma glifo na fonte antiga
-        SelectObject(dc, of); DeleteObject(f);
-        f = CreateFontW(-MulDiv(size, 15, 16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe MDL2 Assets");
-        SelectObject(dc, f); GetTextFaceW(dc, LF_FACESIZE, face); ok = !_wcsicmp(face, L"Segoe MDL2 Assets");
-    }
-    HICON h = NULL;
-    if (ok) {
-        SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(255, 255, 255));
-        DrawTextW(dc, L"\xE9E9", 1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
-        GdiFlush();
-        for (int i = 0; i < size * size; i++) {           // brilho -> alfa, cor branca pre-multiplicada
-            BYTE a = (BYTE)(px[i] & 0xFF);
-            px[i] = ((DWORD)a << 24) | ((DWORD)a << 16) | ((DWORD)a << 8) | a;
-        }
-        void *zeros = calloc((size_t)size * 4, size);
-        HBITMAP mask = CreateBitmap(size, size, 1, 1, zeros); free(zeros);
-        ICONINFO ii = { TRUE, 0, 0, mask, color };
-        h = CreateIconIndirect(&ii);
-        DeleteObject(mask);
-    }
-    SelectObject(dc, of); DeleteObject(f); SelectObject(dc, ob); DeleteObject(color); DeleteDC(dc);
-    return h;
-}
-
-static HICON MakeIcon(int size) {
-    HICON g = MakeGlyphIcon(size); if (g) return g;       // sem a fonte: cai no anel desenhado abaixo
-    BITMAPV5HEADER bi = {0};
-    bi.bV5Size = sizeof bi; bi.bV5Width = size; bi.bV5Height = -size; bi.bV5Planes = 1;
-    bi.bV5BitCount = 32; bi.bV5Compression = BI_BITFIELDS;
-    bi.bV5RedMask = 0x00FF0000; bi.bV5GreenMask = 0x0000FF00; bi.bV5BlueMask = 0x000000FF; bi.bV5AlphaMask = 0xFF000000;
-    DWORD *px; HDC dc = GetDC(NULL);
-    HBITMAP color = CreateDIBSection(dc, (BITMAPINFO *)&bi, DIB_RGB_COLORS, (void **)&px, NULL, 0);
-    ReleaseDC(NULL, dc);
-    void *zeros = calloc((size_t)size * 4, size);          // mascara zerada (a transparencia vem do canal alfa)
-    HBITMAP mask = CreateBitmap(size, size, 1, 1, zeros);
-    free(zeros);
-    double c = (size - 1) / 2.0, r = size / 2.0 - 0.5;
-    for (int y = 0; y < size; y++) for (int x = 0; x < size; x++) {
-        double d = sqrt((x - c) * (x - c) + (y - c) * (y - c));
-        double a = r - d + 0.5; if (a < 0) a = 0; if (a > 1) a = 1;        // borda suave
-        BYTE A = (BYTE)(a * 255);
-        // anel: dentro do circulo, furo central transparente (lembra um "painel/botao")
-        double hole = r * 0.42, h = d - hole + 0.5; if (h < 0) h = 0; if (h > 1) h = 1;
-        A = (BYTE)(A * h);
-        BYTE R = (BYTE)(0x3C * A / 255), G = (BYTE)(0xA6 * A / 255), B = (BYTE)(0xFF * A / 255); // azul, pre-multiplicado
-        px[y * size + x] = ((DWORD)A << 24) | (R << 16) | (G << 8) | B;
-    }
-    ICONINFO ii = { TRUE, 0, 0, mask, color };
-    HICON h = CreateIconIndirect(&ii);
-    DeleteObject(color); DeleteObject(mask);
-    return h;
-}
+// ---------------------------------------------------------------- icone da bandeja: o gatinho de pixel (painel.ico)
+static HICON MakeIcon(int size) { return LoadImageW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON, size, size, 0); }
 
 // ---------------------------------------------------------------- barra de tarefas transparente
 // Duas camadas: (1) politica de acento do DWM na janela da barra; (2) a DLL PainelLeveTap,
@@ -412,6 +347,7 @@ static void UpdateTimer(void) {
 static void ShowMenu(void) {
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, ID_MIXER, L"Mixer de volume");
+    AppendMenuW(m, MF_STRING, ID_CHECK, L"Checklist diário");
     AppendMenuW(m, MF_SEPARATOR, 0, NULL);
     AppendMenuW(m, MF_STRING | (g_transp ? MF_CHECKED : 0), ID_TRANSP, L"Barra de tarefas transparente");
     AppendMenuW(m, MF_STRING | (g_meterOn ? MF_CHECKED : 0), ID_METER, L"Medidor de velocidade");
@@ -444,6 +380,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case ID_STARTUP: SetStartup(!StartupEnabled()); break;
         case ID_BATTERY: g_battOn = !g_battOn; IniWriteInt(L"bateria", g_battOn); ShowBattery(g_battOn); UpdateTimer(); break;
         case ID_MIXER:   Mixer_Toggle(); break;
+        case ID_CHECK:   Checklist_Toggle(); break;
         case ID_EXIT:    DestroyWindow(h); break;
         }
         return 0;
@@ -458,7 +395,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_batt) DrawBattery();                      // tema claro/escuro, DPI, tamanho da barra
         return 0;
     case WM_DESTROY:
-        KillTimer(h, TIMER_TICK); Mixer_Close(); ShowMeter(FALSE); ShowBattery(FALSE); Battery_Stop(); TrayRemove();
+        KillTimer(h, TIMER_TICK); Mixer_Close(); Checklist_Shutdown(); ShowMeter(FALSE); ShowBattery(FALSE); Battery_Stop(); TrayRemove();
         if (g_transp) ApplyTaskbars(ACCENT_DISABLED);
         PostQuitMessage(0); return 0;
     }
@@ -495,6 +432,8 @@ int WINAPI WinMain(HINSTANCE hi, HINSTANCE prev, LPSTR cmd, int show) {
     g_font = CreateFontW(-S(12), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     g_meterW = S(190); g_meterH = S(24);
     Mixer_Init(hi, g_font, g_dpi);
+    { WCHAR cl[MAX_PATH]; wcscpy(cl, g_ini); wcscpy(wcsrchr(cl, L'\\') + 1, L"checklist.txt"); Checklist_Init(hi, g_font, g_dpi, cl); }
+    Notion_Init(g_ini);
     g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     WNDCLASSW wc = {0}; wc.lpfnWndProc = MainProc; wc.hInstance = hi; wc.lpszClassName = L"PainelLeveMain"; RegisterClassW(&wc);
